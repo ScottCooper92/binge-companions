@@ -42,6 +42,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "binge-companions"
 
+// The gates are also a regular included build so the root `check` can run their tests; see build.gradle.kts.
+includeBuild("build-logic/binge-ci-gates")
+
 // The two published modules are named for their artifact ids (#183): a composite build substitutes
 // `group:projectName`, so a consumer's `io.github.scottcooper92:binge-companion-sdk` resolves here. The
 // directories keep their short names.

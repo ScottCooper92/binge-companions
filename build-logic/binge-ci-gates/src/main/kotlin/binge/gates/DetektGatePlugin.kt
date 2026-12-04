@@ -101,7 +101,7 @@ class DetektGatePlugin : Plugin<Project> {
             )
         }
         // By class, not by id. An id is looked up in the applying project's plugin registry, and
-        // under Isolated Projects a subproject configured in parallel could intermittently miss it (#182).
+        // under Isolated Projects a subproject configured in parallel could intermittently miss it.
         project.pluginManager.apply(DetektPlugin::class.java)
 
         val gate = project.extensions.create("detektGate", DetektGateExtension::class.java)

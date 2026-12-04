@@ -294,14 +294,14 @@ class GatesFunctionalTest {
             // Through the extension by name, not the type-safe `detektGate { }` accessor. Under Isolated Projects `first` and
             // `second` configure in parallel, and `second` has twice failed to see a class the plugin registers: once
             // `dev.detekt`, once the extension's type, which left `detektGate`'s lambda without `baselineFile`. This build does
-            // not need the accessor. See #182, which stays open until about 50 clean runs show whether this was the cause.
+            // not need the accessor. Whether this was the cause is still unconfirmed.
             extensions.getByName("detektGate").withGroovyBuilder {
                 (getProperty("baselineFile") as RegularFileProperty).set(layout.settingsDirectory.file("detekt-baseline.xml"))
             }
             """.trimIndent()
         // The root resolves every plugin the subprojects use, once, and they inherit it. Under Isolated Projects the
         // subprojects configure in parallel, and each looking the injected TestKit plugin up for itself has twice come
-        // back "not found" (#327) or without a class the plugin registers (#182). A consumer declares them at the root
+        // back "not found" or without a class the plugin registers. A consumer declares them at the root
         // the same way, `apply false`, for the same reason.
         build(
             "plugins {\n" +
