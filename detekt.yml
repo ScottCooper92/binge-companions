@@ -1,4 +1,4 @@
-# detekt config for :binge-companion-sdk. binge-ci's shared gate, binge.gates.detekt, sets `buildUponDefaultConfig = true`,
+# detekt config for :binge-companion-sdk. the shared gate, binge.gates.detekt, sets `buildUponDefaultConfig = true`,
 # so this file records only DEVIATIONS from detekt's defaults - it is not a full ruleset dump.
 #
 # Formatting is ktlint's job. detekt's own `formatting` ruleset ships in the separate
@@ -13,7 +13,7 @@
 # own subset rather than a published ruleset, and this one takes only the lexical comment rules -
 # FileLength and the Tv* focus rules stayed in Binge, see the `binge:` block below for why.
 
-# detekt 2.x, through binge-ci's shared gate. 2.x fails on any finding by default, so 1.x's
+# detekt 2.x, through the shared gate. 2.x fails on any finding by default, so 1.x's
 # `build: maxIssues: 0` has no counterpart.
 
 potential-bugs:

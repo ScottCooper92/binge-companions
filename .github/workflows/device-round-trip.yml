@@ -52,9 +52,6 @@ jobs:
     with:
       timeout_minutes: 60
       java_version: '21'
-      # binge-ci's Gradle gates are an included build from the binge-ci submodule.
-      # An expression, because actionlint reads a bare 'true' as a bool and rejects it for a string input.
-      submodules: ${{ 'true' }}
       module: ':minify-check'
       device: roundTripAtdApi34
       api_level: '34'
