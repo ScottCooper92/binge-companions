@@ -9,7 +9,7 @@ name: Device round trip (minified)
 # by name. The answer is a function of the committed tree plus the toolchain, so the paths that can change it trigger
 # it, with a weekly run behind them for what changes with time rather than with a diff: the hosted runner image, the
 # aosp-atd system image and Gradle Managed Devices. The lane itself, with its AVD cache, is device-smoke.yml in
-# binge-ci; the cache is saved only on a push to main, so a PR, a dispatch or the weekly run reads it without writing.
+# this directory; the cache is saved only on a push to main, so a PR, a dispatch or the weekly run reads it without writing.
 
 on:
   workflow_dispatch:
@@ -48,12 +48,13 @@ jobs:
   round-trip:
     name: Round trip over Binder on a minified build
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    uses: ScottCooper92/binge-ci/.github/workflows/device-smoke.yml@de44a7c780434385c40ecf599b7f3ebd10e7fb76 # v1.0.59
+    uses: ./.github/workflows/device-smoke.yml
     with:
       timeout_minutes: 60
       java_version: '21'
       # binge-ci's Gradle gates are an included build from the binge-ci submodule.
-      submodules: 'true'
+      # An expression, because actionlint reads a bare 'true' as a bool and rejects it for a string input.
+      submodules: ${{ 'true' }}
       module: ':minify-check'
       device: roundTripAtdApi34
       api_level: '34'
@@ -84,7 +85,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: ScottCooper92/binge-ci/.github/actions/nightly-report@de44a7c780434385c40ecf599b7f3ebd10e7fb76 # v1.0.59
+      - uses: ./.github/actions/nightly-report
         with:
           result: ${{ needs.round-trip.result }}
           title: Weekly device round trip is failing on main

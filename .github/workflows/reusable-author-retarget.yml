@@ -1,0 +1,323 @@
+# Vendored from ScottCooper92/binge-ci at de44a7c780434385c40ecf599b7f3ebd10e7fb76 (v1.0.59). Frozen copy.
+name: Author - catch up a retargeted PR
+
+# Catches a stranded PR up to the default branch, and retargets one opened onto a
+# base that had already merged.
+#
+# A squash-merged parent retargets its child by firing `pull_request` action
+# `edited` - not a CI trigger type - so no CI run and therefore no review. And
+# author-conflicts does not cover it: it acts on `dirty` PRs, and a squash-merged
+# parent leaves the child CLEAN.
+#
+# A merge rather than a rebase, because it both collapses the diff to the PR's own
+# changes and fires `synchronize`, which is the CI trigger and so the review
+# trigger. A rebase would need a force-push over the author bot's own commits.
+#
+# THE CALLER MUST USE `pull_request_target`, not `pull_request`, and it is
+# load-bearing. A `pull_request` workflow is read from the PR's HEAD branch, so it
+# can never run for a PR whose branch predates it - circular, because the branch
+# acquires it by the very merge this performs. `pull_request_target` is read from
+# the BASE branch and runs regardless of what the branch carries.
+#
+# That trigger is dangerous when a workflow EXECUTES checked-out PR code with the
+# base repo's secrets in scope. This job runs `git merge` and `git push` and
+# nothing else. Do not add an execution step here.
+#
+# The caller must NOT add a `concurrency:` block; this workflow has one.
+on:
+  workflow_call:
+    inputs:
+      private_submodules:
+        description: >
+          Names of private repositories, comma- or newline-separated and under the caller's owner, that the
+          checkout fetches as git submodules. Empty (the default) changes nothing. When set, the submodules
+          are fetched with a second, read-only token from the author app, so the app must be installed on
+          every one of them. The token that pushes still reaches the calling repository alone.
+        type: string
+        default: ''
+      runner:
+        description: >
+          runs-on, as a JSON array string. Defaults to a GitHub-hosted runner. This job
+          runs no agent and builds nothing, so it has no reason to want a self-hosted one.
+        type: string
+        default: '["ubuntu-latest"]'
+      default_branch:
+        description: The branch a stranded PR is caught up to, and retargeted onto.
+        type: string
+        default: main
+      agent_label:
+        type: string
+        default: agent
+      author_bot:
+        type: string
+        default: binge-pr-author[bot]
+      author_bot_id:
+        description: >
+          The author app's bot user id, for the commit author address. Passed from the
+          caller's AUTHOR_BOT_ID repository variable — a reusable workflow cannot read
+          the caller's `vars` context.
+        type: string
+        required: true
+      timeout_minutes:
+        type: number
+        default: 10
+    secrets:
+      AUTHOR_APP_ID:
+        required: true
+      AUTHOR_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # These triggers can arrive seconds apart, and two runs pushing one branch is a lost
+  # update. NOT cancel-in-progress: a merge cancelled before its push leaves nothing
+  # behind, but cancelling the winner would.
+  group: author-retarget-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  catch-up:
+    # Two shapes. Base IS the default branch: something retargeted this PR, and
+    # `changes.base` is what makes an `edited` a retarget and not a title tweak. Base is
+    # NOT: opened or labelled onto another branch, which needs an API call to judge, so
+    # the step below decides. `edited` is excluded there - a human restacking
+    # deliberately is not this bot's business.
+    if: >
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.pull_request.base.ref == inputs.default_branch &&
+        (github.event.action == 'ready_for_review' || github.event.changes.base != null)) ||
+       (github.event.pull_request.base.ref != inputs.default_branch &&
+        github.event.action != 'edited'))
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: Mint author app token
+        id: token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.AUTHOR_APP_ID }}
+          private-key: ${{ secrets.AUTHOR_APP_PRIVATE_KEY }}
+
+      - name: Check the PR is opted in
+        id: gate
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          AGENT_LABEL: ${{ inputs.agent_label }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # From the API, not the payload: on a retarget the payload is a snapshot from
+          # before whatever else has happened since, and this check grants writes.
+          labels=$(gh pr view "$PR" --json labels --jq '[.labels[].name] | join(",")')
+          if ! echo ",$labels," | grep -q ",$AGENT_LABEL,"; then
+            echo "PR #$PR is not labelled '$AGENT_LABEL' - leaving it alone."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A base that is not the default branch is usually a LIVE stack. Its own PR and its
+      # existence are the discriminators: no open PR and no branch means nothing will ever
+      # land it, and requiring a MERGED one keeps this off branches that were never a stack.
+      #
+      # Carries on into the merge rather than relying on the resulting `edited` to
+      # re-enter - it would, since an app token fires events, but a fix that depends on
+      # its own trigger fails silently when it does not.
+      - name: Retarget a PR opened onto a base that already merged
+        id: restack
+        if: steps.gate.outputs.skip != 'true' && github.event.pull_request.base.ref != inputs.default_branch
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # The live base, not the payload: `cancel-in-progress: false` means a queued run
+          # carries a snapshot from before an earlier run retargeted this PR, and trusting
+          # it would redo the retarget and re-post the comment.
+          BASE=$(gh pr view "$PR" --json baseRefName --jq .baseRefName) \
+            || { echo "::error::Could not read PR #$PR's current base."; exit 1; }
+          if [ "$BASE" = "$DEFAULT_BRANCH" ]; then
+            echo "PR #$PR is already based on $DEFAULT_BRANCH - a concurrent run must have caught it."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Assigned and guarded, not tested inline: a command substitution that fails
+          # inside `[ ]` does not trip `set -e`, so a dead token would read as "this base
+          # has no PR" and leave a stranded PR stranded - the fault being fixed here.
+          open_pr=$(gh pr list --state open --head "$BASE" --json number --jq '.[].number') \
+            || { echo "::error::Could not list open PRs for base '$BASE'."; exit 1; }
+          merged_pr=$(gh pr list --state merged --head "$BASE" --json number --jq '.[].number') \
+            || { echo "::error::Could not list merged PRs for base '$BASE'."; exit 1; }
+
+          if [ -n "$open_pr" ]; then
+            echo "PR #$PR is stacked on '$BASE', which still has an open PR - the stack is live."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Whether the base still EXISTS is the discriminator; its PR history is only the explanation.
+          # A long-lived branch that once merged through a PR and is still there is a live base, and a
+          # PR opened onto it is not a stranded stack. Only a 404 reads as gone: any other failure is
+          # a dead token or an outage, and treating it as "deleted" would retarget a live PR.
+          err=$(mktemp)
+          if gh api "repos/${GH_REPO}/branches/${BASE}" --silent 2>"$err"; then
+            echo "PR #$PR is based on '$BASE', which still exists - not a stranded stack, leaving it alone."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif ! grep -q 'HTTP 404' "$err"; then
+            cat "$err"
+            echo "::error::Could not read whether branch '$BASE' still exists."
+            exit 1
+          fi
+          if [ -z "$merged_pr" ]; then
+            echo "::warning::PR #$PR is based on '$BASE', which has no PR of its own, open or merged. Not a stack this workflow understands - leaving it alone."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh pr edit "$PR" --base "$DEFAULT_BRANCH"
+          printf 'Retargeted this PR to `%s`. Its base, `%s`, had already merged and been deleted, so nothing was ever going to land underneath it and the PR could not merge through the stack.\n\nThe diff now shows every commit on this branch that is not on `%s` - which may be more than you intended if the branch was cut from a stale copy of `%s`.\n' \
+            "$DEFAULT_BRANCH" "$BASE" "$DEFAULT_BRANCH" "$BASE" | gh pr comment "$PR" --body-file -
+          echo "Retargeted PR #$PR from '$BASE' to $DEFAULT_BRANCH."
+
+      # A separate, read-only token for the submodule fetch, so the write token below reaches the calling
+      # repository alone: an agent run here must not be able to write to a private submodule's repository.
+      - name: Mint a read-only token for private submodules
+        id: submodule_token
+        if: steps.gate.outputs.skip != 'true' && steps.restack.outputs.skip != 'true' && inputs.private_submodules != ''
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.AUTHOR_APP_ID }}
+          private-key: ${{ secrets.AUTHOR_APP_PRIVATE_KEY }}
+          repositories: ${{ inputs.private_submodules }}
+          permission-contents: read
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.skip != 'true' && steps.restack.outputs.skip != 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+          token: ${{ steps.token.outputs.token }}
+
+      # Not `submodules: recursive` on the checkout: that would fetch them with the write token, and
+      # persist it into each submodule. The read-only token is passed through the environment of this
+      # step alone, never written to a git config. A consumer may build from a git submodule
+      # (binge-seerr includes binge-companions as one), and an agent that cannot build the checkout
+      # cannot fix or judge it.
+      - name: Fetch the submodules
+        if: steps.gate.outputs.skip != 'true' && steps.restack.outputs.skip != 'true'
+        env:
+          SUBMODULE_TOKEN: ${{ steps.submodule_token.outputs.token }}
+          PRIVATE_SUBMODULES: ${{ inputs.private_submodules }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          n=${GIT_CONFIG_COUNT:-0}
+          add() { export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2"; n=$((n + 1)); }
+          # As actions/checkout did for submodules: an ssh-form URL is fetched over https.
+          add url.https://github.com/.insteadOf git@github.com:
+          if [ -n "$PRIVATE_SUBMODULES" ]; then
+            basic=$(printf 'x-access-token:%s' "$SUBMODULE_TOKEN" | base64 -w0)
+            echo "::add-mask::$basic"
+            mapfile -t repos < <(sed -e 's/[, ]/\n/g' <<<"$PRIVATE_SUBMODULES" | sed '/^$/d')
+            for repo in "${repos[@]}"; do
+              # `<repo>` and `<repo>.git` both: git matches the URL path on whole segments, so a
+              # `.gitmodules` URL that ends in .git is not matched by the bare name. The empty value
+              # first clears any header a broader key left for this URL, so exactly one goes out.
+              for name in "$repo" "$repo.git"; do
+                add "http.https://github.com/$OWNER/$name.extraheader" ""
+                add "http.https://github.com/$OWNER/$name.extraheader" "AUTHORIZATION: basic $basic"
+              done
+            done
+          fi
+          export GIT_CONFIG_COUNT=$n GIT_TERMINAL_PROMPT=0
+          git submodule sync --recursive
+          # --force: a submodule checkout left from an earlier run, or edited since, must not keep the old
+          # pin. A render against it reads as "no change" for a PR whose whole change is the pin.
+          git submodule update --init --recursive --force
+          # Every submodule has to be at the commit the PR head records. `+` is a different commit, `-` is
+          # not initialised and `U` is a conflict: any of them means a render would not be of this PR.
+          status=$(git submodule status --recursive)
+          if grep -q '^[+U-]' <<<"$status"; then
+            echo "::error::a submodule is not at the pin this commit records:"
+            grep '^[+U-]' <<<"$status"
+            exit 1
+          fi
+          if [ -n "$status" ]; then echo "Submodules are at the pins this commit records:"; echo "$status"; fi
+
+      - name: Merge the base in, if the branch is behind
+        if: steps.gate.outputs.skip != 'true' && steps.restack.outputs.skip != 'true'
+        env:
+          AUTHOR_BOT: ${{ inputs.author_bot }}
+          AUTHOR_BOT_ID: ${{ inputs.author_bot_id }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [ -n "${AUTHOR_BOT_ID:-}" ] \
+            || { echo "::error::The author_bot_id input is empty - the caller's AUTHOR_BOT_ID variable is unset."; exit 1; }
+          git config user.name "$AUTHOR_BOT"
+          git config user.email "${AUTHOR_BOT_ID}+${AUTHOR_BOT}@users.noreply.github.com"
+
+          # Guarded: an unnoticed fetch failure merges a stale ref and reports success.
+          git fetch origin "$DEFAULT_BRANCH" \
+            || { echo "::error::Could not fetch origin/$DEFAULT_BRANCH."; exit 1; }
+
+          # The common case, since most edits are a title or body. An empty merge would
+          # spend a CI run to say nothing.
+          if git merge-base --is-ancestor "origin/$DEFAULT_BRANCH" HEAD; then
+            echo "PR #$PR already contains origin/$DEFAULT_BRANCH - nothing to catch up."
+            exit 0
+          fi
+
+          if git merge "origin/$DEFAULT_BRANCH" --no-edit; then
+            git push || { echo "::error::Merged $DEFAULT_BRANCH cleanly but the push was rejected."; exit 1; }
+            echo "Caught PR #$PR up to $DEFAULT_BRANCH; the push will trigger CI and, with it, review."
+          else
+            # A real conflict is author-conflicts' job, but that only sweeps after CI on a push to
+            # the default branch. Off the squash-merged-parent path, where the parent's merge is that
+            # push, nothing may follow, so the PR is told rather than left conflicted in silence.
+            # Once per head.
+            git merge --abort || true
+            echo "::warning::PR #$PR conflicts with $DEFAULT_BRANCH; left for author-conflicts' next sweep or a human."
+            sha=$(git rev-parse HEAD)
+            marker="<!-- retarget-conflict:${sha} -->"
+            comments=$(gh api "repos/${GH_REPO}/issues/${PR}/comments?per_page=100" \
+              --paginate --jq '.[].body')
+            if ! grep -qF "$marker" <<<"$comments"; then
+              printf '%s\nThis PR needed catching up to `%s`, but merging it in conflicts, so I left the branch as it was. author-conflicts resolves conflicts after the next push to `%s`; to move sooner, merge `%s` in by hand.\n' \
+                "$marker" "$DEFAULT_BRANCH" "$DEFAULT_BRANCH" "$DEFAULT_BRANCH" | gh pr comment "$PR" --body-file -
+            fi
+          fi
+
+      # A failure here silently restores the exact condition this workflow removes: the PR
+      # left waiting on nobody.
+      #
+      # always(), not failure(), to catch a cancel by timeout-minutes. Gated on the opt-in
+      # check having SUCCEEDED and admitted the PR - if that step is what broke, the label
+      # was never read, and commenting on a PR that may not carry it is worse than silence.
+      - name: Report a failed catch-up
+        if: >
+          always() && job.status != 'success' &&
+          steps.gate.outcome == 'success' && steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          marker="<!-- retarget-failed:${SHA} -->"
+          comments=$(gh api "repos/${GH_REPO}/issues/${PR}/comments?per_page=100" \
+            --paginate --jq '.[].body')
+          if ! grep -qF "$marker" <<<"$comments"; then
+            printf '%s\nThis PR needed catching up to `%s` - retargeted, promoted, or opened onto a base that had already merged - and I could not do it: the workflow run itself failed ([log](%s)). Nothing was pushed, so no CI run and no review will follow on its own. Merging `%s` in by hand will start it moving again.\n' \
+              "$marker" "$DEFAULT_BRANCH" "$RUN_URL" "$DEFAULT_BRANCH" | gh pr comment "$PR" --body-file -
+          fi
