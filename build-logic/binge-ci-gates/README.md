@@ -1,5 +1,8 @@
 # Shared Gradle gates
 
+> This is a verbatim copy, kept that way so a later hand-copy stays a clean diff. Paths and job names below describe the
+> original repository: here the build is `build-logic/binge-ci-gates`, included from `settings.gradle.kts`, and its tests run under the root `check`.
+
 Gradle plugins for the build checks the consumers share. Each one wires its task into `check`, so a
 consumer's `./gradlew build` runs it with nothing else to remember.
 
