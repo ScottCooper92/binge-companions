@@ -8,7 +8,7 @@ run-name: >-
         && format('sweep after {0}', github.event.workflow_run.head_branch)
       || 'sweep · dispatched' }}
 
-# Thin caller. The workflow itself lives in ScottCooper92/binge-ci.
+# Thin caller. The workflow itself is reusable-author-conflicts.yml in this directory.
 #
 # PUBLIC repository: the fork filter inside the scan is the control here, not a
 # formality. The `agent` label stays maintainers-only.
@@ -20,11 +20,11 @@ on:
 
 jobs:
   resolve:
-    # A fork PR never reaches the bot. binge-ci refuses one too, and this keeps the guard in sight
+    # A fork PR never reaches the bot. the reusable workflow refuses one too, and this keeps the guard in sight
     # here (binge-design-system#407). It checks the events that name a head repository and lets the others through.
     #
     # Only a dispatch or CI on a push to the default branch is a sweep, which also leaves out the
-    # scheduled canary run of CI. binge-ci checks the same, but its group is joined first, and a
+    # scheduled canary run of CI. the reusable workflow checks the same, but its group is joined first, and a
     # group holds one pending run: a PR's CI run finishing would cancel a queued sweep and then
     # skip. Filtered here, it never starts.
     if: >-
@@ -33,11 +33,11 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_branch == github.event.repository.default_branch))
-    uses: ScottCooper92/binge-ci/.github/workflows/author-conflicts.yml@de44a7c780434385c40ecf599b7f3ebd10e7fb76 # v1.0.59
+    uses: ./.github/workflows/reusable-author-conflicts.yml
     with:
       dispatched: ${{ github.event_name == 'workflow_dispatch' }}
       author_bot_id: ${{ vars.AUTHOR_BOT_ID }}
-      # No governed_extra_paths: the base list in binge-ci's governed-paths action
+      # No governed_extra_paths: the base list in the governed-paths action
       # covers what claude-code-action rewrites, and this repo has nothing beyond
       # it. `.ai/` is not rewritten by the action, so it does not belong here.
       conflict_rules: |

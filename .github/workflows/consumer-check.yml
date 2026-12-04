@@ -2,7 +2,7 @@ name: Consumer check (binge-seerr)
 
 # Compiles binge-seerr, the reference companion, against this PR's contracts and SDK. `buf breaking`
 # guards the wire format; it cannot see a Kotlin-level break in the SDK that binge-seerr compiles
-# as a composite build. Thin caller: the workflow lives in ScottCooper92/binge-ci.
+# as a composite build. Thin caller: the workflow is reusable-consumer-check.yml in this directory.
 #
 # Informational, and deliberately a separate workflow with its own name. bot-review, author-ci-fix
 # and author-conflicts match the workflow named `CI` by name, so a red result here cannot start an
@@ -41,7 +41,7 @@ permissions:
 
 jobs:
   seerr:
-    uses: ScottCooper92/binge-ci/.github/workflows/consumer-check.yml@de44a7c780434385c40ecf599b7f3ebd10e7fb76 # v1.0.59
+    uses: ./.github/workflows/reusable-consumer-check.yml
     with:
       consumer: ScottCooper92/binge-seerr
       tasks: ':app:compileDebugKotlin :app:compileDebugUnitTestKotlin'

@@ -1,0 +1,489 @@
+# Vendored from ScottCooper92/binge-ci at de44a7c780434385c40ecf599b7f3ebd10e7fb76 (v1.0.59). Frozen copy.
+name: Device smoke
+
+# An emulator lane: a Gradle Managed Device run of instrumentation tests on a hosted runner. Every
+# step here is one a consumer learned the hard way, and each was copied between them until it lived
+# here.
+#
+# It runs on a GitHub-hosted Linux runner by default. Those have had KVM since April 2024, but
+# /dev/kvm is root-owned, so a udev rule has to make it writable before an emulator can use it. A
+# stock runner also has too little free disk for an AVD's userdata partition once the SDK and the
+# build's dependencies have landed, so the lane deletes preinstalled toolchains first.
+#
+# The device setup task runs on its own, at --info. An emulator that fails to boot otherwise reports
+# an empty error list: AGP collects only the emulator lines containing `ERROR` into the message and
+# logs the rest at info, which Gradle drops by default. showKernelLogging is the other half: without
+# it the emulator prints nothing to collect. Both are needed, and neither alone fills the message.
+# The test run gets showKernelLogging but not --info, so a full build is not logged at info level.
+#
+# The AVD, its system image and the emulator package are cached through restore-avd-cache and
+# save-avd-cache. The save runs only on a push to the default branch, so a dispatch or a scheduled
+# run reads the canonical entry without overwriting it. It is gated on the setup step rather than
+# the job: the AVD is valid once setup succeeds, whatever the tests then do.
+#
+# The caller owns the triggers and the concurrency group. A scheduled run should have a group of its
+# own, or a push cancels it mid-run and the cancellation reads as a failure. The caller also owns
+# any report on a red scheduled run: the nightly-report action does that from a job of its own.
+#
+# The caller must hold `actions: write`. save-avd-cache deletes the previous entry with
+# `gh cache delete` before saving, and without the permission that delete fails quietly and the
+# cache freezes at its first content.
+on:
+  workflow_call:
+    inputs:
+      private_submodules:
+        description: >
+          Names of private repositories, comma- or newline-separated and under the caller's owner, that the
+          checkout fetches as git submodules. Empty (the default) changes nothing. When set, the checkout
+          uses a GitHub App token that can read the caller and these repositories, so the app must be
+          installed on every one of them.
+        type: string
+        default: ''
+      runner:
+        description: >
+          runs-on, as a JSON array string. The runner needs KVM. A self-hosted one also needs the
+          runner user able to write /dev/kvm, since the udev step may have no sudo there.
+        type: string
+        default: '["ubuntu-latest"]'
+      timeout_minutes:
+        description: A first run downloads and boots the system image, and the build may be a full R8 pass.
+        type: number
+        default: 90
+      ref:
+        description: The branch or SHA to test. Empty tests the commit that triggered the run.
+        type: string
+        default: ''
+      submodules:
+        description: Passed to actions/checkout. A composite build that includes a submodule needs `true`.
+        type: string
+        default: 'false'
+      java_version:
+        description: The JDK the build runs on.
+        type: string
+        default: '21'
+      module:
+        description: The Gradle project that declares the managed device.
+        type: string
+        default: ':app'
+      device:
+        description: The managed device's name, as declared in the build (e.g. pixelApi34).
+        type: string
+        required: true
+      api_level:
+        description: The device's apiLevel. Part of the AVD cache key.
+        type: string
+        required: true
+      system_image_source:
+        description: The device's systemImageSource (e.g. aosp-atd). Part of the AVD cache key.
+        type: string
+        required: true
+      default_branch:
+        description: The caller's default branch. Part of the cache key, and the only branch whose pushes save it.
+        type: string
+        required: true
+      tasks:
+        description: >
+          The test run: Gradle tasks and flags, space-separated, e.g.
+          `:app:pixelApi34DebugAndroidTest -PminifyDebug`. The GPU and kernel-logging switches are
+          added here. A value cannot contain a space.
+        type: string
+        required: true
+      gpu:
+        description: The emulator's GPU mode. A hosted runner has no GPU to hand it.
+        type: string
+        default: swiftshader_indirect
+      free_disk:
+        description: >
+          Delete preinstalled toolchains to make room for the AVD. Only ever acts on a GitHub-hosted
+          runner, whatever this says.
+        type: boolean
+        default: true
+      results_dir:
+        description: >
+          Where the device run writes its JUnit XML. The lane fails if no test case is recorded
+          there, because a managed-device run whose instrumentation crashes before it finds a test
+          still reports success. Empty skips the check.
+        type: string
+        default: app/build/outputs/androidTest-results
+      expected_tests:
+        description: >
+          Test method names, space-separated, that must each appear in the results. Use it for the
+          tests the lane exists to run, so one quietly filtered out is a failure.
+        type: string
+        default: ''
+      artifact_name:
+        type: string
+        default: device-smoke-results
+      artifact_paths:
+        description: Newline-separated paths to upload, on success too.
+        type: string
+        default: |
+          app/build/reports/androidTests/**
+          app/build/outputs/androidTest-results/**
+      retention_days:
+        type: number
+        default: 3
+      capture_logcat:
+        description: >
+          Record `adb logcat` for the whole run and upload it with the test results. A managed-device run
+          keeps no logcat when the instrumentation process crashes, so a crash before any test runs leaves
+          no cause to read. The capture starts before the device is created, restarts when the adb server
+          does, stops at about 100 MB, and is kept for `retention_days`. Off by default.
+        type: boolean
+        default: false
+      gradle_cache_read_only:
+        description: >
+          Restore the Gradle cache without saving one. When false, setup-gradle's own default applies (save
+          on the default branch, restore only on the rest). Default true: this lane is never the one job per
+          repository that writes it, and a second copy of the Gradle home costs 1 to 3.5 GB of the
+          repository's cache quota on every push to the default branch. Set false only in a repository
+          where this is its only Gradle job.
+        type: boolean
+        default: true
+    secrets:
+      REVIEWER_APP_ID:
+        description: Only read when `private_submodules` is set, to mint the read-only submodule token.
+        required: false
+      REVIEWER_APP_PRIVATE_KEY:
+        required: false
+      local_properties:
+        description: >
+          Lines to write to `local.properties` before the build, for credentials the consumer's
+          Gradle reads from there. Never printed. Leave it unset when the build needs none.
+        required: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  smoke:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: Name the calling repository
+        id: repo
+        if: inputs.private_submodules != ''
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # A `schedule` run carries no `repository` in its event payload, so the name comes from the context.
+          echo "name=${REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+      # github.sha rather than github.ref as the fallback: on a push or a schedule the ref
+      # re-resolves the branch and could test a newer commit than the one that triggered the run.
+      # A separate, read-only token: this job only reads the checkout. The caller is listed too, because
+      # `repositories` replaces the default scope of the caller alone.
+      - name: Mint a read-only token for private submodules
+        id: submodule_token
+        if: inputs.private_submodules != ''
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          repositories: ${{ format('{0},{1}', steps.repo.outputs.name, inputs.private_submodules) }}
+          permission-contents: read
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: ${{ inputs.submodules }}
+          token: ${{ steps.submodule_token.outputs.token || github.token }}
+
+      # Through the environment, not an inline expression, so the value stays masked if a step ever
+      # runs with `set -x`. The check is in the script because the secrets context cannot be read by a
+      # step's own `if`. It replaces any `local.properties` the checkout carries.
+      - name: Write local.properties
+        env:
+          LOCAL_PROPERTIES: ${{ secrets.local_properties }}
+        run: |
+          set -euo pipefail
+          if [ -z "$LOCAL_PROPERTIES" ]; then
+            echo "No local_properties secret passed; leaving local.properties alone."
+            exit 0
+          fi
+          printf '%s\n' "$LOCAL_PROPERTIES" > local.properties
+
+      # The emulator's own preflight reports the disk requirement as met, then fails on the
+      # partition it cannot create, so a shortfall shows up only as a failed boot. The numbers
+      # either side are what make the next shortfall quick to diagnose. Hosted runners only:
+      # these are a hosted image's paths, and deleting them anywhere else is not this lane's call.
+      - name: Free disk space for the emulator
+        if: ${{ inputs.free_disk }}
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "Not a GitHub-hosted runner, so nothing is deleted."
+            exit 0
+          fi
+          df -h /
+          sudo rm -rf "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell
+          docker system prune -af || true
+          df -h /
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        with:
+          cache-read-only: ${{ inputs.gradle_cache_read_only || (github.event.repository != null && github.ref_name != github.event.repository.default_branch) }}
+          cache-cleanup: on-success
+
+      # A hosted runner has far less RAM than a consumer's own gradle.properties usually sizes the daemon for,
+      # and this job runs a full R8 pass with the daemon resident beside the emulator. These are ci-setup's
+      # hosted-runner numbers, so keep them in step with its "Tune Gradle for CI runners" step. Hosted only: a
+      # self-hosted runner's memory is not this lane's to guess, and the consumer's own settings stand there.
+      # Written to GRADLE_USER_HOME, not ~/.gradle, which a container running as root never reads.
+      - name: Tune Gradle for a hosted runner
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "Not a GitHub-hosted runner, so the project's own Gradle settings stand."
+            exit 0
+          fi
+          guh="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$guh"
+          {
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=768m -XX:+UseParallelGC -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8"
+            echo "kotlin.daemon.jvmargs=-Xmx1g"
+            echo "org.gradle.workers.max=2"
+          } > "$guh/gradle.properties"
+          echo "Gradle tuning written to $guh/gradle.properties:"
+          cat "$guh/gradle.properties"
+
+      # Accepts the licences the system image download needs, and installs the SDK on a runner
+      # that has none. packages drops the action's default `tools`, which Google no longer serves.
+      - uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4
+        with:
+          log-accepted-android-sdk-licenses: false
+          packages: platform-tools
+
+      # continue-on-error because a self-hosted runner may have no sudo. Failing here would hide
+      # the check below, which says what is actually wrong.
+      - name: Enable KVM for the runner user
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Without KVM an x86_64 emulator refuses to start or falls back to software emulation, which
+      # looks like a hang. Fail in seconds rather than at the timeout.
+      - name: Check the runner can virtualise
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::No /dev/kvm on this runner, so no emulator can run here."
+            exit 1
+          fi
+          if [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm exists but is not writable by $(id -un). Add the runner user to the 'kvm' group."
+            exit 1
+          fi
+          echo "/dev/kvm present and writable."
+
+      # Local actions are read from the default branch, not from the checkout above. Inside a reusable
+      # workflow `./` resolves against the CALLER's workspace, and this job's workspace holds the PR
+      # head (and whatever the agent wrote there), so an action loaded from it would run PR-supplied
+      # code with this job's tokens. The trusted copy is fetched afresh at each point where the tree
+      # may have changed, and kept out of git so `git add -A` never stages it.
+      - name: Clear the trusted actions
+        if: always()
+        shell: bash
+        run: rm -rf .ci-trusted
+      - name: Fetch the trusted actions
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .ci-trusted
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Keep the trusted actions out of git
+        if: always()
+        shell: bash
+        run: |
+          rm -rf .ci-trusted/.git
+          if git_dir=$(git rev-parse --git-dir 2>/dev/null); then
+            mkdir -p "$git_dir/info"
+            grep -qxF '/.ci-trusted/' "$git_dir/info/exclude" 2>/dev/null || echo '/.ci-trusted/' >> "$git_dir/info/exclude"
+          fi
+      # A miss is not a failure: setup below falls back to the full download and boot.
+      - name: Restore AVD cache
+        uses: ./.ci-trusted/.github/actions/restore-avd-cache
+        with:
+          device: ${{ inputs.device }}
+          api-level: ${{ inputs.api_level }}
+          system-image-source: ${{ inputs.system_image_source }}
+          default-branch: ${{ inputs.default_branch }}
+
+      # Started before the device exists, so the first boot is in it. `adb wait-for-device` blocks until there is
+      # one, and the loop starts it again when it ends, because Gradle restarts the adb server between its tasks
+      # and that closes the stream. A capture that is lost, or never started, must not fail the lane: the lane's
+      # verdict is the tests.
+      - name: Start recording logcat
+        id: logcat
+        if: ${{ inputs.capture_logcat }}
+        env:
+          LOGCAT_FILE: ${{ github.workspace }}/device-smoke-logcat.txt
+          LOGCAT_MAX_BYTES: '104857600'
+        run: |
+          # -e off: the runner starts a step with it on, and nothing here may turn a green lane red.
+          set +e
+          set -uo pipefail
+          # The SDK's adb first, the one Gradle's managed devices use: two adb versions on one host kill each
+          # other's server on every restart. `adb` on PATH only when the SDK has none.
+          adb_bin=""
+          for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+            [ -n "$root" ] && [ -x "$root/platform-tools/adb" ] && adb_bin="$root/platform-tools/adb" && break
+          done
+          [ -n "$adb_bin" ] || adb_bin=$(command -v adb || true)
+          if [ -z "$adb_bin" ]; then
+            echo "::warning::capture_logcat is on but adb was not found, so no logcat is recorded."
+            exit 0
+          fi
+          : > "$LOGCAT_FILE"
+          export ADB="$adb_bin"
+          loop="$RUNNER_TEMP/logcat-loop.sh"
+          cat > "$loop" <<'LOOP'
+          while :; do
+            size=$(stat -c %s "$LOGCAT_FILE" 2> /dev/null || echo 0)
+            [ "$size" -lt "$LOGCAT_MAX_BYTES" ] || break
+            "$ADB" wait-for-device logcat -v threadtime -b all >> "$LOGCAT_FILE" 2>&1 &
+            run=$!
+            # One stream can last the whole test step, so the cap is watched while it runs, not only between runs.
+            # Not a pipe into `head`: a runner starts its steps with SIGPIPE ignored, and a writer that ignores it
+            # is not stopped by a closed pipe. The file can pass the cap by what is written in half a second.
+            while kill -0 "$run" 2> /dev/null; do
+              size=$(stat -c %s "$LOGCAT_FILE" 2> /dev/null || echo 0)
+              if [ "$size" -ge "$LOGCAT_MAX_BYTES" ]; then
+                kill "$run" 2> /dev/null
+                break
+              fi
+              sleep 0.5
+            done
+            wait "$run" 2> /dev/null
+            sleep 2
+          done
+          LOOP
+          # Its own process group, so the stop step can end the loop and the adb under it together.
+          setsid bash "$loop" > /dev/null 2>&1 &
+          echo "pid=$!" >> "$GITHUB_OUTPUT"
+
+      # --stacktrace costs nothing on a success, and a setup failure otherwise ends in a bare
+      # message that Gradle suggests --stacktrace for without applying it.
+      - name: Create the managed-device snapshot
+        id: setup-device
+        env:
+          TASK: ${{ inputs.module }}:${{ inputs.device }}Setup
+          GPU: ${{ inputs.gpu }}
+        run: |
+          set -euo pipefail
+          ./gradlew "$TASK" \
+            "-Pandroid.testoptions.manageddevices.emulator.gpu=$GPU" \
+            -Pandroid.experimental.testOptions.managedDevices.emulator.showKernelLogging=true \
+            --info \
+            --stacktrace
+
+      - name: Run the tests on the device
+        id: tests
+        env:
+          TASKS: ${{ inputs.tasks }}
+          GPU: ${{ inputs.gpu }}
+        run: |
+          set -euo pipefail
+          read -ra tasks <<<"$TASKS"
+          ./gradlew "${tasks[@]}" \
+            "-Pandroid.testoptions.manageddevices.emulator.gpu=$GPU" \
+            -Pandroid.experimental.testOptions.managedDevices.emulator.showKernelLogging=true
+
+      - name: Require the tests to have run
+        if: ${{ inputs.results_dir != '' }}
+        env:
+          RESULTS_DIR: ${{ inputs.results_dir }}
+          EXPECTED: ${{ inputs.expected_tests }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          files=("$RESULTS_DIR"/**/TEST-*.xml)
+          # Read once into a variable: under pipefail, `grep | grep -q` can fail on the first
+          # grep's SIGPIPE and report a test missing that is there.
+          cases=""
+          if [ ${#files[@]} -gt 0 ]; then
+            cases=$(grep -h '<testcase' "${files[@]}" || true)
+          fi
+          if [ -z "$cases" ]; then
+            echo "::error::No test case recorded under $RESULTS_DIR, so no test ran. The instrumentation probably crashed before it found one."
+            exit 1
+          fi
+          read -ra expected <<<"$EXPECTED"
+          missing=0
+          for t in "${expected[@]}"; do
+            if ! grep -qF "name=\"$t\"" <<<"$cases"; then
+              echo "::error::Expected test $t is missing from the results."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      # A custom `if:` gets an implicit success() unless it names a status function, so without
+      # !cancelled() a failing test step would skip the save and the cache would never fill.
+      - name: Save AVD cache
+        if: >-
+          ${{ !cancelled() && steps.setup-device.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == format('refs/heads/{0}', inputs.default_branch) }}
+        uses: ./.ci-trusted/.github/actions/save-avd-cache
+        with:
+          device: ${{ inputs.device }}
+          api-level: ${{ inputs.api_level }}
+          system-image-source: ${{ inputs.system_image_source }}
+          default-branch: ${{ inputs.default_branch }}
+          github-token: ${{ github.token }}
+
+      # Ends the capture before the upload reads the file: the loop and the adb under it share a process group.
+      # No `set -e`: a loop that already ended, or a pid that was never recorded, is nothing to fail on.
+      - name: Stop recording logcat
+        if: ${{ always() && inputs.capture_logcat }}
+        env:
+          LOGCAT_PID: ${{ steps.logcat.outputs.pid }}
+          LOGCAT_FILE: ${{ github.workspace }}/device-smoke-logcat.txt
+        run: |
+          set +e
+          set -uo pipefail
+          if [[ $LOGCAT_PID =~ ^[0-9]+$ ]]; then
+            kill -- "-$LOGCAT_PID" 2> /dev/null || true
+          fi
+          if [ -f "$LOGCAT_FILE" ]; then
+            echo "Recorded $(stat -c %s "$LOGCAT_FILE") bytes of logcat."
+          else
+            echo "No logcat was recorded."
+          fi
+
+      # On success too: a managed-device run that installs nothing and runs no tests still exits
+      # 0, and the report is the only place that shows.
+      - name: Upload test results
+        id: upload
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: |
+            ${{ inputs.artifact_paths }}
+            ${{ inputs.capture_logcat && 'device-smoke-logcat.txt' || '' }}
+          if-no-files-found: ignore
+          retention-days: ${{ inputs.retention_days }}
+
+      # The lane's verdict is the test steps above. An upload that fails on the repository's artifact
+      # storage quota says nothing about the device, so it must not turn a green run red: it warns
+      # instead, and the report is what is lost.
+      - name: Say that the results were not uploaded
+        if: ${{ always() && steps.upload.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          echo "::warning::The test results could not be uploaded (artifact storage, or the upload itself). The tests' own result stands."
