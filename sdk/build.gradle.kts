@@ -78,7 +78,7 @@ dependencies {
 }
 
 // detekt analyses `:binge-companion-sdk` and not `:binge-companion-contracts`: the only Kotlin under contracts/src/main is protoc's
-// output, which is not checked in, and its one hand-written file is a test. binge-ci's shared gate
+// output, which is not checked in, and its one hand-written file is a test. The shared gate
 // pins it to src/main, for the same reason: a test's shape is not the SDK's contract. It also wires
 // the debug compilation's classpath on, without which UnsafeCallOnNullableType, the `!!` ban, loads
 // and silently never fires. Binge's custom `binge:` comment rules (#39) load onto the same run.

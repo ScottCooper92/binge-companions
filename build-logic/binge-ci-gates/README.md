@@ -1,0 +1,220 @@
+# Shared Gradle gates
+
+> This is a verbatim copy, kept that way so a later hand-copy stays a clean diff. Paths and job names below describe the
+> original repository: here the build is `build-logic/binge-ci-gates`, included from `settings.gradle.kts`, and its tests run under the root `check`.
+
+Gradle plugins for the build checks the consumers share. Each one wires its task into `check`, so a
+consumer's `./gradlew build` runs it with nothing else to remember.
+
+They used to be copied between repositories, like the bots were. This is the one copy.
+
+This is a Gradle included build, not a published artifact. A consumer already pins binge-ci by
+commit, so the gates arrive at that commit with no new repository and no new pin.
+
+## The plugins
+
+| Plugin id | Task | Fails when |
+| --- | --- | --- |
+| `binge.gates.translation-staleness` | `checkTranslationStaleness` | A translated source string changed and its translations were not re-confirmed. |
+| `binge.gates.detekt` | `detekt` | detekt finds a new violation. The plugin is the wiring; the rules are the consumer's. |
+| `binge.gates.baseline-staleness` | `checkBaselineStaleness` | The detekt baseline holds an entry the code no longer produces. |
+| `binge.gates.baseline-staleness-aggregate` | `checkBaselineStaleness`, at the root | A baseline several projects share holds an entry none of them produces. |
+| `binge.gates.tv-material-separation` | `checkTvMaterialSeparation` | TV source imports Material 3, or phone source imports tv-material. |
+
+### Translation staleness
+
+Lint catches a missing translation, an extra one and a drifted placeholder. It does not catch a
+reworded source string, because the translation is still there and still well-formed. So the hash
+of every translated source string is committed, and the check fails when one moves.
+
+The fix is to read the translation it names, then run `./gradlew updateTranslationHashes` and
+commit the hash file. There is no allowlist: re-stamping is the record that someone looked.
+The hash file can be union-merged (`merge=union`); a key left on two lines fails the check, so re-stamp.
+
+Apply it to the project at the repository root, or to the one module that holds the strings.
+
+```kotlin
+translationStaleness {
+    hashFile = layout.settingsDirectory.file("translation-hashes.txt") // the default
+    excludes.add("shared-ui/**") // an included build that checks its own strings
+}
+```
+
+`rootDirectory` (default: the settings directory) is what paths and module keys are relative to.
+`includes` and `excludes` are globs under it, and `stringFiles` adds files by hand.
+
+### detekt
+
+Applies detekt 2.x (`dev.detekt`) at the version in this build's catalog, so a consumer applies
+`binge.gates.detekt` in its place. A consumer's `detekt.yml` and baseline have to be 2.x's: the
+rule and config names changed from 1.x. detekt 2.x will not apply without the Kotlin Gradle plugin
+on the build classpath, so the gate fails at once with a message saying so. It does three things a
+bare detekt setup does not.
+
+- **Production source only.** Every detekt task reads `src/main`, minus files named `…PreviewData.kt`.
+  On a Kotlin Multiplatform module, with `sourceDirectory` unset, it reads every `src/*Main`
+  directory (`commonMain`, `jvmMain`, `androidMain`, and so on) and never a `*Test` one. Setting
+  `sourceDirectory` still wins on either.
+- **Type resolution.** A detekt task carries no classpath by default, and without one the rules
+  that need types load and never fire. `UnsafeCallOnNullableType`, the `!!` ban, is one. The plugin
+  wires the compile classpath of one Kotlin compilation onto every detekt task: `main` on a JVM
+  project, `debug` on an Android one. On a Kotlin Multiplatform module it is `main` of the `jvm`
+  target, or of the Android target when there is no `jvm` target. That classpath resolves
+  `commonMain` and the chosen target's own source set. The other platforms' source sets are
+  analysed without types, so the type-resolved rules do not fire there. `typeResolutionCompilation`
+  overrides the compilation.
+- **Compiler errors.** detekt prints `There were N compiler errors found during analysis` and
+  still passes. A type-resolved rule is blind to code that did not resolve, so the `!!` ban goes
+  quiet there with a green build. The gate reads that line. With `allowedCompilerErrors` unset it
+  only warns, and names the number to set. With it set, a higher count fails the build, and a
+  lower one says to lower the limit, down to 0, so the number can only go down.
+- **An optional baseline**, so the gate can be zero new findings rather than zero total.
+
+```kotlin
+detektGate {
+    baselineFile = layout.settingsDirectory.file("detekt-baseline.xml") // unset means no baseline
+    customRulesProject = ":detekt-rules" // unset means none
+}
+```
+
+`configFile` defaults to `detekt.yml` in the settings directory. `additionalConfigs` adds files read after it, such as a
+shared fragment from the `binge-ci` submodule (`additionalConfigs.from(layout.settingsDirectory.file("binge-ci/detekt/design-system-bans.yml"))`).
+detekt reads a later file over an earlier one key by key and replaces a list rather than merging it, so a fragment owns the
+lists it sets. The gate refuses a build in which two config files set the same list (`checkDetektConfigClashes`), naming the list and the files, since the earlier file's entries would otherwise be dropped silently. Empty by default, which changes nothing. `sourceDirectory`, `excludes`,
+`jvmTarget` (`17`), `buildUponDefaultConfig` (true), `parallel` (true) and
+`typeResolutionCompilation` and `allowedCompilerErrors` (unset: report only) cover the rest. The custom rules stay in the consumer; only the wiring
+is shared.
+
+### Preview data that stays analysed
+
+An excluded file is not analysed, and an `internal` declaration in it is invisible to detekt: the
+module's compiled classes are a binary dependency, and `internal` stops at the module boundary. Every
+reference to it counts as a compiler error, and the rules that need types go quiet for the caller with
+a green build. `suppressedPaths` lists globs that are analysed so they resolve, and never reported on:
+
+```kotlin
+detektGate {
+    suppressedPaths = listOf("**/*PreviewData.kt") // the same glob in `excludes` is dropped; empty by default, which changes nothing
+    suppressedRuleSets = listOf("binge", "Compose") // custom rule sets beyond detekt's own
+}
+```
+
+The gate writes a config layer with `excludes` on each built-in rule set and each one named in
+`suppressedRuleSets`, after the consumer's `detekt.yml`. A rule set not named there reports on the
+suppressed paths. detekt reads a later config file over an earlier one, so a rule set that already
+carries its own `excludes` in `detekt.yml` would have them replaced by the layer, and the files it left
+out would start reporting. The task fails and names the set instead; a rule's own `excludes` is fine.
+
+### Baseline staleness
+
+detekt passes on a baseline entry that matches nothing. An orphaned entry reads as debt still owed,
+and it absorbs the next real finding of that rule in that file. This plugin runs detekt once more
+with no baseline, as `detektWithoutBaseline`, and fails on any baselined rule and file the run no
+longer reports.
+
+It applies `binge.gates.detekt` and reads the same config, source and `baselineFile`, so the two runs
+agree on which rules are on. With no baseline set, or none on disk, both tasks skip.
+
+That is the per-project mode, and the default: each project's baseline is judged by that project's
+findings. A build whose projects share one root baseline needs the aggregate mode instead. There,
+each project sees only its own findings, so every entry another project owns looks stale.
+
+Apply `binge.gates.baseline-staleness` to each project as before, pointing `baselineFile` at the
+root file. Set the aggregate property for the whole build, and apply
+`binge.gates.baseline-staleness-aggregate` to the root project:
+
+```properties
+# root gradle.properties
+binge.gates.baseline-staleness.aggregate=true
+```
+
+```kotlin
+// each project
+detektGate {
+    baselineFile = layout.settingsDirectory.file("detekt-baseline.xml")
+}
+
+// root build.gradle.kts
+plugins {
+    id("binge.gates.baseline-staleness-aggregate")
+}
+
+baselineStalenessAggregate {
+    baselineFile = layout.projectDirectory.file("detekt-baseline.xml") // the default
+}
+```
+
+The property tells each project to skip its own check. Each project publishes its
+`detektWithoutBaseline` report as an outgoing variant. The root `checkBaselineStaleness` resolves
+that variant from every subproject, and fails only on an entry no project produces any more. A
+project that does not apply `binge.gates.baseline-staleness` publishes nothing, so its findings keep
+no entry alive. The root plugin refuses to apply without the property.
+
+The property and the root plugin go together. With the property set and no root plugin, every
+project skips its own check, and nothing checks the baseline at all.
+
+Nothing reads another project's model, so the aggregate works under Gradle's Isolated Projects. Its
+test runs with `org.gradle.unsafe.isolated-projects=true`. Name the baseline through
+`layout.settingsDirectory` rather than `rootProject`, which Isolated Projects does not allow.
+
+### tv-material separation
+
+`androidx.tv.material3` and `androidx.compose.material3` each ship a `MaterialTheme`. The symbols
+share a simple name, so the wrong import compiles and renders subtly wrong. The check reads import
+lines only, so the package names can still appear in prose.
+
+A file is **TV source** if it sits under one of `tvModulePaths`, or has a `tvPackage` segment in its
+path. A file under one of `neutralPackages` may import neither library. Everything else is **phone
+source**. The one sanctioned crossing is a token adapter, named in `allowlist`.
+
+```kotlin
+tvMaterialSeparation {
+    sources.from(fileTree(".") { include("**/src/**/*.kt"); exclude("**/build/**") })
+    tvModulePaths.add("ui-tv")
+    tvPackage = "tv" // the default
+    neutralPackages.add("catalog/registry")
+    allowlist.add("ui-tv/src/main/kotlin/com/example/tv/theme/Tokens.kt")
+    themeTypeNames.addAll("AppColors", "AppShapes") // quoted in the failure message
+}
+```
+
+`sources` is required: a check that finds no files fails rather than passing. Paths are relative to
+`rootDirectory`, which defaults to the settings directory. To keep the allowlist in a file, read it
+into the property: `allowlist.addAll(file("tv-allowlist.txt").readLines().filter { it.isNotBlank() })`.
+
+## Using them
+
+Include the build in `settings.gradle.kts`, at the path where the consumer has binge-ci checked out:
+
+```kotlin
+pluginManagement {
+    includeBuild("binge-ci/gradle-plugins")
+}
+```
+
+Then apply a plugin by id, with no version:
+
+```kotlin
+plugins {
+    id("binge.gates.detekt")
+    id("binge.gates.baseline-staleness")
+}
+```
+
+Each consumer adopts the gates in a PR of its own, replacing its copy of the check in the same PR.
+Nothing here changes a consumer's build until it does.
+
+## Versions
+
+`gradle/libs.versions.toml` pins detekt, the Kotlin Gradle plugin and JUnit to the consumers'
+versions. The Kotlin plugin is compiled against and never shipped: the consumer's build supplies it.
+The Gradle wrapper matches the consumers' too.
+
+## Its own gate
+
+`./gradlew build` in this directory compiles the plugins, validates them and runs the tests. The
+other gates are tested against a case they must pass and a case they must fail, because a gate
+that breaks usually breaks by passing everything. `binge.gates.detekt` is tested end to end: its
+custom rules are wired into `detektPlugins`, type resolution makes the `!!` ban fire on a JVM project
+and on an Android one, an Android module's `BuildConfig` resolves, and baseline staleness runs against
+detekt's own output. CI runs it as the `gradle-plugins` job.

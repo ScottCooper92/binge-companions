@@ -1,8 +1,7 @@
 pluginManagement {
-    // The shared Gradle gates come from binge-ci as source, through a submodule pinned to the release
-    // the workflows also pin; tools/check-binge-ci-lockstep.sh fails CI when the two differ. Its
-    // plugins are applied by id with no version.
-    includeBuild("binge-ci/gradle-plugins")
+    // The shared Gradle gates are an included build, copied from binge-ci at de44a7c (v1.0.59) and frozen there.
+    // Fixes made in binge-ci afterwards have to be copied in by hand. Its plugins are applied by id with no version.
+    includeBuild("build-logic/binge-ci-gates")
 
     repositories {
         // Google first, for its own groups: the Android Gradle plugin is published only there, and asking Central

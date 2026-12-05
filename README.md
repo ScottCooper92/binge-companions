@@ -120,14 +120,13 @@ repository, [binge-seerr](https://github.com/ScottCooper92/binge-seerr).
 
 ## Building
 
-The build includes Gradle plugins from the `binge-ci` submodule, so clone with it:
+The build includes its shared Gradle gates from `build-logic/binge-ci-gates`, so a plain clone is enough:
 
 ```sh
-git clone --recurse-submodules https://github.com/ScottCooper92/binge-companions
+git clone https://github.com/ScottCooper92/binge-companions
 ```
 
-In an existing clone, run `git submodule update --init` once. Without the submodule the build stops
-with "Included build … does not exist". Then run:
+Then run:
 
 ```sh
 ./gradlew build
