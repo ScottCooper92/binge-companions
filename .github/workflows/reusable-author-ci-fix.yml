@@ -961,7 +961,7 @@ jobs:
           inputs.toolchain == 'jvm' &&
           steps.pr.outputs.skip != 'true' && steps.guard.outputs.skip != 'true' &&
           steps.log.outputs.skip != 'true'
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-read-only: true
           cache-cleanup: on-success
@@ -1849,7 +1849,7 @@ jobs:
         if: >
           inputs.toolchain == 'jvm' &&
           steps.decide.outputs.skip != 'true' && steps.log.outputs.skip != 'true'
-        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-read-only: true
           cache-cleanup: on-success

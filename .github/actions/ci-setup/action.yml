@@ -95,7 +95,7 @@ runs:
         java-version: ${{ inputs.java-version }}
 
     - name: Set up Gradle
-      uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+      uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
       with:
         # Persistence is a property of the container, not of "self-hosted", so the caller states
         # it. With a persistent ~/.gradle the cache service is a redundant round-trip; without
