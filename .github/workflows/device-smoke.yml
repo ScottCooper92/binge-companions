@@ -257,7 +257,7 @@ jobs:
 
       # Accepts the licences the system image download needs, and installs the SDK on a runner
       # that has none. packages drops the action's default `tools`, which Google no longer serves.
-      - uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           log-accepted-android-sdk-licenses: false
           packages: platform-tools
