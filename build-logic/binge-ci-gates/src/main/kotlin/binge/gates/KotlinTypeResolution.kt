@@ -68,9 +68,11 @@ internal object KotlinTypeResolution {
             // error, and stops applying the rules that need types to that code.
             val javaClasses =
                 (this as? KotlinJvmAndroidCompilation)?.compileJavaTaskProvider?.flatMap { it.destinationDirectory }
+            // detekt 2.0.0-alpha.7 moved the type-resolution classpath of `Detekt` from `classpath` to `libraries`;
+            // `classpath` is deprecated there and no longer feeds the analysis, so rules that need types never fired.
             project.tasks.withType(Detekt::class.java).configureEach {
-                classpath.from(classpathFiles, outputClasses)
-                if (javaClasses != null) classpath.from(javaClasses)
+                libraries.from(classpathFiles, outputClasses)
+                if (javaClasses != null) libraries.from(javaClasses)
             }
             project.tasks.withType(DetektCreateBaselineTask::class.java).configureEach {
                 classpath.from(classpathFiles, outputClasses)
